@@ -132,6 +132,15 @@ export function mapTransactionToSupabaseRow(tx: Transaction) {
 }
 
 export function mapSupabaseRowToTransaction(row: any): Transaction {
+  const notesStr = String(row.notes || '');
+  const extractedPxkMatch = notesStr.match(/\[(PXK-[^\]]+)\]/i);
+  const extractedExcelCustomMatch = notesStr.match(/^\[([^\]]+)\]\s*Xuất\s+(?:kho\s+)?FIFO/i);
+  const extractedVoucherCode =
+    row.voucher_code ||
+    row.voucherCode ||
+    (extractedPxkMatch ? extractedPxkMatch[1].trim().toUpperCase() : undefined) ||
+    (extractedExcelCustomMatch ? extractedExcelCustomMatch[1].trim().toUpperCase() : undefined);
+
   return {
     id: String(row.id || ''),
     partId: String(row.part_id || row.partId || ''),
@@ -144,8 +153,9 @@ export function mapSupabaseRowToTransaction(row: any): Transaction {
     person: String(row.person || ''),
     locationId: String(row.location_id || row.locationId || ''),
     productionOrder: String(row.production_order || row.productionOrder || ''),
+    voucherCode: extractedVoucherCode,
     reasonOrPurpose: String(row.reason_or_purpose || row.reasonOrPurpose || ''),
-    notes: String(row.notes || ''),
+    notes: notesStr,
     stockBefore: typeof row.stock_before === 'number' ? row.stock_before : Number(row.stock_before) || 0,
     stockAfter: typeof row.stock_after === 'number' ? row.stock_after : Number(row.stock_after) || 0,
   };
@@ -997,6 +1007,46 @@ export const supabaseRelationalStore = {
       return mapped;
     } catch (err) {
       logSupabaseError('selectTransactions catch', err);
+      return null;
+    }
+  },
+
+  /**
+   * Fetches ALL recent transactions since `startDate` with automatic 1000-row pagination
+   * so large BOM exports (130+ lines each) are never truncated by row limits during reconciliation.
+   */
+  async selectRecentTransactions(startDate: string, maxRows: number = 5000): Promise<Transaction[] | null> {
+    try {
+      const { client, isConfigured } = getActiveSupabaseClient();
+      if (!isConfigured || !client) return null;
+
+      const columns =
+        'id, part_id, part_code, part_name, unit, type, quantity, date, person, location_id, production_order, reason_or_purpose, notes, stock_before, stock_after, created_at';
+      const result: Transaction[] = [];
+      const pageSize = 1000;
+      let page = 0;
+
+      while (result.length < maxRows) {
+        const { data, error } = await client
+          .from('transactions')
+          .select(columns)
+          .gte('date', startDate)
+          .order('date', { ascending: false })
+          .range(page * pageSize, (page + 1) * pageSize - 1);
+
+        if (error) {
+          logSupabaseError('selectRecentTransactions', error);
+          return page === 0 ? null : result;
+        }
+        if (!data || data.length === 0) break;
+        result.push(...data.map(mapSupabaseRowToTransaction));
+        if (data.length < pageSize) break;
+        page++;
+      }
+
+      return result;
+    } catch (err) {
+      logSupabaseError('selectRecentTransactions catch', err);
       return null;
     }
   },

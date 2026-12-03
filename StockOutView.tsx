@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import * as XLSX from 'xlsx';
-import { Part, AppSettings, BomExportVoucher, BomExportVoucherItem } from './types';
+import { Part, AppSettings, BomExportVoucher, BomExportVoucherItem, Transaction } from './types';
 import { storageService, isLocationMatch } from './storage';
 import { ArrowUpRight, CheckCircle2, AlertTriangle, AlertCircle, Package, Clock, User, FileCode, FileText, QrCode, Zap, Printer, X, FileSpreadsheet, Upload, Download, MapPin, RotateCcw, Check, PlusCircle, Layers, ListChecks, Search, Trash2, Sparkles, Filter, Plus, RefreshCw } from 'lucide-react';
 import { SearchableSelect, SelectOption } from './SearchableSelect';
@@ -113,6 +113,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
   // Printable BOM Dispatch Order Sheet Modal State
   const [bomPrintModalData, setBomPrintModalData] = useState<{
     voucherCode?: string;
+    voucherType?: 'BOM' | 'EXCEL' | 'MANUAL';
     modelName: string;
     modelQty: number;
     dateTime: string;
@@ -130,6 +131,8 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
       totalQtyOut: number;
       fifoLocation: string;
       status?: string;
+      isExtraConsumable?: boolean;
+      extraNote?: string;
     }>;
   } | null>(null);
 
@@ -138,10 +141,16 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
   const [isVoucherHistoryOpen, setIsVoucherHistoryOpen] = useState(false);
   const [searchVoucherTerm, setSearchVoucherTerm] = useState('');
   const [voucherFilterStatus, setVoucherFilterStatus] = useState<'ALL' | 'PARTIAL' | 'COMPLETED'>('ALL');
+  const [isExecutingBomOut, setIsExecutingBomOut] = useState(false);
+  const isExecutingBomOutRef = useRef(false);
 
   const refreshSavedVouchers = () => {
     setSavedVouchers(storageService.getBomExportVouchers());
   };
+
+  useEffect(() => {
+    refreshSavedVouchers();
+  }, [parts]);
 
   // Đối soát & Bù phiếu BOM (On-Demand khi bấm nút UI)
   const [isReconciling, setIsReconciling] = useState(false);
@@ -149,23 +158,27 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
   const handleReconcileBomVouchers = async () => {
     setIsReconciling(true);
     setMessage({
-      type: 'info',
-      text: '🔄 Đang tiến hành đối soát các giao dịch xuất BOM trong tuần và kiểm tra bù phiếu lên Supabase Cloud...',
+      type: 'info' as any,
+      text: '🔄 Đang tiến hành đối soát các giao dịch xuất BOM & File Excel trong tuần và kiểm tra bù phiếu lên Supabase Cloud...',
     });
     try {
       const result = await storageService.reconcileBomVouchersAndQueueFromTransactions({ daysLimit: 7 });
       refreshSavedVouchers();
       onSuccess();
 
-      if (result.restoredVouchers > 0) {
+      if (result.restoredVouchers > 0 || result.cleanedDuplicates > 0 || result.restoredQueueItems > 0) {
+        const partsMsg: string[] = [];
+        if (result.restoredVouchers > 0) partsMsg.push(`bù ${result.restoredVouchers} phiếu xuất thiếu`);
+        if (result.restoredQueueItems > 0) partsMsg.push(`khôi phục ${result.restoredQueueItems} dòng chờ bóc tách`);
+        if (result.cleanedDuplicates > 0) partsMsg.push(`hợp nhất ${result.cleanedDuplicates} phiếu trùng mã`);
         setMessage({
           type: 'success',
-          text: `🎉 Đã đối soát thành công ${result.restoredVouchers} phiếu bị thiếu! Đã tái lập và đồng bộ lên Supabase Cloud.`,
+          text: `🎉 Đã đối soát thành công (${partsMsg.join(', ')}) và đồng bộ lên Supabase Cloud!`,
         });
       } else {
         setMessage({
           type: 'success',
-          text: `✅ Đã đối soát xong ${result.scannedCount} giao dịch BOM trong tuần! Toàn bộ phiếu xuất kho đều đầy đủ, không có phiếu nào bị thiếu.`,
+          text: `✅ Đã đối soát xong ${result.scannedCount} giao dịch BOM & Excel trong tuần! Toàn bộ phiếu xuất kho đều đầy đủ, không có phiếu nào bị thiếu.`,
         });
       }
     } catch (err: any) {
@@ -181,6 +194,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
   // Xuất phiếu xuất kho theo model BOM ra file Excel (.xlsx) với cấu trúc cột y chang bản in
   const handleExportVoucherExcel = (voucher: {
     voucherCode?: string;
+    voucherType?: 'BOM' | 'EXCEL' | 'MANUAL';
     modelName: string;
     modelQty: number;
     dateTime: string;
@@ -191,6 +205,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
   }) => {
     try {
       const isPartial = voucher.status === 'PARTIAL';
+      const isExcelVoucher = voucher.voucherType === 'EXCEL';
       const statusText = isPartial ? 'ĐANG XUẤT BÙ' : 'ĐÃ HOÀN THÀNH 100%';
       const formattedDate = voucher.dateTime
         ? new Date(voucher.dateTime).toLocaleString('vi-VN')
@@ -198,9 +213,15 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
 
       // 1. Tiêu đề và thông tin chung y chang bản in
       const sheetData: any[][] = [
-        ['PHIẾU XUẤT KHO & SOẠN HÀNG THEO MODEL (BOM)'],
+        [isExcelVoucher ? 'PHIẾU XUẤT KHO THEO FILE EXCEL (CHUẨN FIFO)' : 'PHIẾU XUẤT KHO & SOẠN HÀNG THEO MODEL (BOM)'],
         ['Mã Phiếu:', voucher.voucherCode || 'N/A', '', 'Trạng Thái:', statusText],
-        ['Tên Model (Lệnh SX):', voucher.modelName, '', 'Số Lượng Sản Xuất:', `${voucher.modelQty} Bộ`],
+        [
+          isExcelVoucher ? 'Đơn Hàng / File Excel:' : 'Tên Model (Lệnh SX):',
+          voucher.modelName,
+          '',
+          isExcelVoucher ? 'Số Mã Linh Kiện:' : 'Số Lượng Sản Xuất:',
+          isExcelVoucher ? `${(voucher.items || []).length} Mã LK` : `${voucher.modelQty} Bộ`,
+        ],
         ['Thời Gian Thực Hiện:', formattedDate, '', 'Người Lập / Soạn Hàng:', voucher.person],
         ['Số Đợt Xuất:', `Đợt ${voucher.dispatchRounds || 1}`, '', 'Ghi Chú:', 'Quản Lý Kho Linh Kiện - Cơ Chế Xuất Kho Từng Phần / Xuất Bù FIFO'],
         [],
@@ -230,6 +251,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
         const rem = item.remainingQty ?? Math.max(0, req - exp);
         const sysPart = storageService.getPartByCode(item.partCode) || parts.find((p) => p.code.toLowerCase() === item.partCode.toLowerCase());
         const totalStock = sysPart ? sysPart.currentStock : 0;
+        const resolvedUnit = sysPart?.unit || item.unit || 'Cái';
 
         totalReq += req;
         totalExp += exp;
@@ -244,7 +266,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
           idx + 1,
           item.partCode,
           item.partName + (item.isExtraConsumable ? ` [Tiêu hao thêm${item.extraNote ? `: ${item.extraNote}` : ''}]` : ''),
-          item.unit,
+          resolvedUnit,
           item.isExtraConsumable ? 'Tiêu hao thêm' : item.bomQtyPerSet,
           req,
           exp,
@@ -670,7 +692,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                     rowKey,
                     partCode: item.partCode,
                     partName: item.partName,
-                    unit: item.unit,
+                    unit: sysPart?.unit || item.unit || 'Cái',
                     bomQtyPerSet: item.quantity,
                     requiredQty,
                     currentStock,
@@ -703,7 +725,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                     rowKey,
                     partCode: item.partCode,
                     partName: item.partName,
-                    unit: item.unit,
+                    unit: sysPart?.unit || item.unit || 'Cái',
                     bomQtyPerSet: item.bomQtyPerSet,
                     requiredQty,
                     currentStock,
@@ -738,7 +760,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                 rowKey,
                 partCode: ex.partCode,
                 partName: ex.partName,
-                unit: ex.unit,
+                unit: sysPart?.unit || ex.unit || 'Cái',
                 bomQtyPerSet: 0,
                 requiredQty,
                 currentStock,
@@ -763,11 +785,16 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
         const totalRoundOutQty = checkedItems.reduce((sum, i) => sum + i.qtyThisRound, 0);
         const totalRemainingAfterQty = checkedItems.reduce((sum, i) => sum + i.remainingAfterRound, 0);
 
-        const handleExecuteBomOut = () => {
+        const handleExecuteBomOut = async () => {
+          if (isExecutingBomOutRef.current) return;
           if (!person.trim()) {
             setMessage({ type: 'error', text: 'Vui lòng chọn hoặc nhập tên người nhận linh kiện!' });
             return;
           }
+
+          isExecutingBomOutRef.current = true;
+          setIsExecutingBomOut(true);
+          try {
 
           if (bomWorkflowMode === 'new') {
             if (!currentBOM) {
@@ -800,6 +827,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
               }
             }
 
+            await storageService.syncBomVoucherCodesFromCloud();
             const allVouchers = storageService.getBomExportVouchers();
             const allQueue = storageService.getKittingQueue();
             const allTxs = storageService.getTransactions();
@@ -930,6 +958,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
             existingVouchers.unshift(savedVoucher);
             storageService.saveBomExportVouchers(existingVouchers);
             storageService.syncActiveVoucherToKittingQueue(savedVoucher);
+            await storageService.flushBomAndKittingToCloud();
             refreshSavedVouchers();
 
             setMessage({
@@ -941,6 +970,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
 
             setBomPrintModalData({
               voucherCode: savedVoucher.voucherCode,
+              voucherType: savedVoucher.voucherType,
               modelName: savedVoucher.modelName,
               modelQty: savedVoucher.modelQty,
               dateTime: savedVoucher.dateTime,
@@ -982,6 +1012,8 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
 
             const updatedItems = selectedBackorderVoucher.items.map((item) => {
               const match = checkedItems.find((ci) => ci.partCode === item.partCode);
+              const catalogPart = parts.find((p) => p.code.toLowerCase() === item.partCode.toLowerCase());
+              const resolvedUnit = match?.unit || catalogPart?.unit || item.unit || 'Cái';
               const requiredQty = item.requiredQty ?? (item.bomQtyPerSet * (selectedBackorderVoucher.modelQty || 1));
               const oldExported = item.exportedQty ?? item.totalQtyOut ?? 0;
 
@@ -989,6 +1021,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                 const remaining = item.remainingQty ?? Math.max(0, requiredQty - oldExported);
                 return {
                   ...item,
+                  unit: resolvedUnit,
                   requiredQty,
                   exportedQty: oldExported,
                   remainingQty: remaining,
@@ -1019,11 +1052,17 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                   date: new Date(dateTime).toISOString(),
                   person: person.trim() || 'Thủ kho',
                   productionOrder: selectedBackorderVoucher.modelName,
-                  reasonOrPurpose: 'Sản xuất theo Model (BOM) - Xuất bù',
-                  notes: `[Xuất bù Đợt ${nextRound}] Phiếu ${selectedBackorderVoucher.voucherCode} - Model ${selectedBackorderVoucher.modelName} (Đợt này: +${qtyOutThisRound} ${match.unit})`,
+                  reasonOrPurpose:
+                    selectedBackorderVoucher.voucherType === 'EXCEL'
+                      ? 'Xuất kho theo File Excel - Xuất bù'
+                      : 'Sản xuất theo Model (BOM) - Xuất bù',
+                  notes: `[Xuất bù Đợt ${nextRound}] Phiếu ${selectedBackorderVoucher.voucherCode} - ${selectedBackorderVoucher.modelName} (Đợt này: +${qtyOutThisRound} ${match.unit})`,
                   locationId: locationName,
                   voucherCode: selectedBackorderVoucher.voucherCode,
-                  voucherTitle: `Xuất bù Đợt ${nextRound} - ${selectedBackorderVoucher.modelName}`,
+                  voucherTitle:
+                    selectedBackorderVoucher.voucherType === 'EXCEL'
+                      ? selectedBackorderVoucher.modelName
+                      : `Xuất bù Đợt ${nextRound} - ${selectedBackorderVoucher.modelName}`,
                   sourceBin: locationName,
                 });
 
@@ -1040,6 +1079,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
 
               return {
                 ...item,
+                unit: resolvedUnit,
                 requiredQty,
                 exportedQty: newExported,
                 remainingQty: newRemaining,
@@ -1051,12 +1091,63 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
             });
 
             // Thực hiện xuất bù hàng loạt siêu tốc (1 lần ghi nguyên khối, không lag, không nghẽn mạng)
+            let backorderBatchResult: { transactions: Transaction[]; updatedParts: Part[] } | null = null;
             if (batchStockOutItems.length > 0) {
-              storageService.executeBatchStockOut({ items: batchStockOutItems });
+              backorderBatchResult = storageService.executeBatchStockOut({ items: batchStockOutItems });
             }
 
-            const totalQtyRequired = updatedItems.reduce((sum, i) => sum + (i.requiredQty || 0), 0);
-            const totalQtyOut = updatedItems.reduce((sum, i) => sum + (i.exportedQty || 0), 0);
+            // Cập nhật lại vị trí lấy thực tế (hỗ trợ nhiều vị trí gộp trên 1 dòng) từ giao dịch vừa xuất
+            const actualLocByPartCode = new Map<string, string>();
+            (backorderBatchResult?.transactions || []).forEach((tx) => {
+              if (tx.partCode && tx.locationId) {
+                actualLocByPartCode.set(tx.partCode.trim().toLowerCase(), tx.locationId);
+              }
+            });
+
+            const finalUpdatedItems = updatedItems.map((it) => {
+              const pKey = it.partCode.trim().toLowerCase();
+              const actualLoc = actualLocByPartCode.get(pKey);
+              if (!actualLoc) return it;
+
+              const isPlaceholderLoc = (loc?: string) => {
+                if (!loc) return true;
+                const low = loc.trim().toLowerCase();
+                return (
+                  !low ||
+                  low === 'kho chính' ||
+                  low === 'chưa phân vị trí' ||
+                  low.includes('hết tồn') ||
+                  low.includes('chờ xuất bù')
+                );
+              };
+
+              let mergedLoc = actualLoc;
+              if (!isPlaceholderLoc(it.fifoLocation)) {
+                const existingParts = it.fifoLocation.split(',').map((s) => s.trim()).filter(Boolean);
+                const newParts = actualLoc.split(',').map((s) => s.trim()).filter(Boolean);
+                const seen = new Set(existingParts.map((s) => s.toLowerCase()));
+                newParts.forEach((np) => {
+                  if (!seen.has(np.toLowerCase())) {
+                    existingParts.push(np);
+                    seen.add(np.toLowerCase());
+                  }
+                });
+                mergedLoc = existingParts.join(', ');
+              }
+
+              const summaryRow = roundItemsSummary.find((r) => r.partCode.trim().toLowerCase() === pKey);
+              if (summaryRow) {
+                summaryRow.fifoLocation = actualLoc;
+              }
+
+              return {
+                ...it,
+                fifoLocation: mergedLoc,
+              };
+            });
+
+            const totalQtyRequired = finalUpdatedItems.reduce((sum, i) => sum + (i.requiredQty || 0), 0);
+            const totalQtyOut = finalUpdatedItems.reduce((sum, i) => sum + (i.exportedQty || 0), 0);
             const totalQtyRemaining = Math.max(0, totalQtyRequired - totalQtyOut);
             const overallStatus = totalQtyRemaining === 0 ? 'COMPLETED' : 'PARTIAL';
 
@@ -1070,7 +1161,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
             });
 
             const updatedVoucher = storageService.updateBomExportVoucher(selectedBackorderVoucher.id, {
-              items: updatedItems,
+              items: finalUpdatedItems,
               totalQtyRequired,
               totalQtyOut,
               totalQtyRemaining,
@@ -1078,6 +1169,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
               dispatchRounds: nextRound,
               roundsHistory,
             });
+            await storageService.flushBomAndKittingToCloud();
 
             refreshSavedVouchers();
 
@@ -1090,6 +1182,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
 
             setBomPrintModalData({
               voucherCode: updatedVoucher.voucherCode,
+              voucherType: updatedVoucher.voucherType,
               modelName: updatedVoucher.modelName,
               modelQty: updatedVoucher.modelQty,
               dateTime: dateTime || new Date().toISOString(),
@@ -1100,6 +1193,10 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
             });
 
             onSuccess();
+          }
+          } finally {
+            isExecutingBomOutRef.current = false;
+            setIsExecutingBomOut(false);
           }
         };
 
@@ -1155,10 +1252,10 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                       ? 'bg-indigo-100 text-indigo-400 border-indigo-200 cursor-not-allowed'
                       : 'bg-white hover:bg-indigo-50 text-indigo-700 border-indigo-200 hover:border-indigo-300'
                   }`}
-                  title="Quét đối soát các giao dịch xuất BOM trong tuần để bù phiếu còn thiếu lên Supabase"
+                  title="Quét đối soát các giao dịch xuất BOM & File Excel trong tuần để bù phiếu còn thiếu lên Supabase"
                 >
                   <RefreshCw className={`w-4 h-4 text-indigo-600 ${isReconciling ? 'animate-spin' : ''}`} />
-                  <span>{isReconciling ? 'Đang đối soát & bù phiếu...' : 'Đối soát & Bù phiếu BOM'}</span>
+                  <span>{isReconciling ? 'Đang đối soát & bù phiếu...' : 'Đối soát & Bù phiếu'}</span>
                 </button>
               </div>
 
@@ -1227,7 +1324,10 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                     required={true}
                     options={partialVouchers.map((v) => ({
                       value: v.id,
-                      label: `[${v.voucherCode}] Model: ${v.modelName} (${v.modelQty} bộ)`,
+                      label:
+                        v.voucherType === 'EXCEL'
+                          ? `[${v.voucherCode}] File Excel: ${v.modelName} (${v.totalPartsCount || v.items.length} LK)`
+                          : `[${v.voucherCode}] Model: ${v.modelName} (${v.modelQty} bộ)`,
                       sublabel: `Đã xuất: ${(v.totalQtyOut || 0).toLocaleString('vi-VN')} | Còn nợ: ${(v.totalQtyRemaining || 0).toLocaleString('vi-VN')} | Đợt tiếp theo: Đợt ${(v.dispatchRounds || 1) + 1}`,
                       badge: `Nợ ${(v.totalQtyRemaining || 0).toLocaleString('vi-VN')}`,
                     }))}
@@ -1247,7 +1347,11 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                           {selectedBackorderVoucher.voucherCode}
                         </span>
                         <span className="text-xs font-extrabold text-slate-800">
-                          Model: <span className="text-blue-700">{selectedBackorderVoucher.modelName}</span> ({selectedBackorderVoucher.modelQty} bộ)
+                          {selectedBackorderVoucher.voucherType === 'EXCEL' ? 'File Excel:' : 'Model:'}{' '}
+                          <span className="text-blue-700">{selectedBackorderVoucher.modelName}</span>{' '}
+                          ({selectedBackorderVoucher.voucherType === 'EXCEL'
+                            ? `${selectedBackorderVoucher.totalPartsCount || selectedBackorderVoucher.items.length} LK`
+                            : `${selectedBackorderVoucher.modelQty} bộ`})
                         </span>
                       </div>
                       <p className="text-xs text-slate-600">
@@ -1599,10 +1703,10 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
 
                   <button
                     type="button"
-                    disabled={bomWorkflowMode === 'new' && (!modelQty || Number(modelQty) <= 0)}
+                    disabled={isExecutingBomOut || (bomWorkflowMode === 'new' && (!modelQty || Number(modelQty) <= 0))}
                     onClick={handleExecuteBomOut}
                     className={`w-full sm:w-auto px-6 py-4 rounded-xl text-sm font-black shadow-lg transition-all flex items-center justify-center space-x-2 shrink-0 ${
-                      bomWorkflowMode === 'new' && (!modelQty || Number(modelQty) <= 0)
+                      isExecutingBomOut || (bomWorkflowMode === 'new' && (!modelQty || Number(modelQty) <= 0))
                         ? 'bg-slate-200 text-slate-400 cursor-not-allowed shadow-none border border-slate-300'
                         : bomWorkflowMode === 'new'
                         ? totalRemainingAfterQty > 0
@@ -1613,7 +1717,9 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                   >
                     <ArrowUpRight className="w-5 h-5" />
                     <span>
-                      {bomWorkflowMode === 'new'
+                      {isExecutingBomOut
+                        ? 'ĐANG XUẤT KHO & ĐỒNG BỘ...'
+                        : bomWorkflowMode === 'new'
                         ? (!modelQty || Number(modelQty) <= 0)
                           ? 'VUI LÒNG ĐIỀN SỐ LƯỢNG SẢN XUẤT'
                           : totalRemainingAfterQty > 0
@@ -1694,7 +1800,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                         ? 'bg-indigo-300 text-white cursor-not-allowed'
                         : 'bg-indigo-600 hover:bg-indigo-700 text-white'
                     }`}
-                    title="Quét đối soát các giao dịch xuất theo BOM trong tuần, tự động tái lập và bù các mã phiếu xuất còn thiếu lên Supabase"
+                    title="Quét đối soát các giao dịch xuất theo BOM & File Excel trong tuần, tự động tái lập và bù các mã phiếu xuất còn thiếu lên Supabase"
                   >
                     {isReconciling ? (
                       <>
@@ -1704,7 +1810,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                     ) : (
                       <>
                         <CheckCircle2 className="w-4 h-4 text-indigo-200" />
-                        <span>Đối soát & Bù phiếu BOM</span>
+                        <span>Đối soát & Bù phiếu</span>
                       </>
                     )}
                   </button>
@@ -1788,11 +1894,14 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                                       )}
                                     </div>
                                     <h4 className="font-extrabold text-slate-900 text-sm mt-1">
-                                      Model: <span className="text-blue-700 font-bold">{v.modelName}</span>
+                                      {v.voucherType === 'EXCEL' ? 'File Excel:' : 'Model:'}{' '}
+                                      <span className="text-blue-700 font-bold">{v.modelName}</span>
                                     </h4>
                                   </div>
-                                  <span className="px-2.5 py-1 text-white text-xs font-black rounded-lg shrink-0 bg-pink-600">
-                                    {v.modelQty} Bộ
+                                  <span className={`px-2.5 py-1 text-white text-xs font-black rounded-lg shrink-0 ${v.voucherType === 'EXCEL' ? 'bg-blue-600' : 'bg-pink-600'}`}>
+                                    {v.voucherType === 'EXCEL'
+                                      ? `${v.totalPartsCount || v.items.length} LK`
+                                      : `${v.modelQty} Bộ`}
                                   </span>
                                 </div>
 
@@ -1863,6 +1972,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                                     onClick={() => {
                                       setBomPrintModalData({
                                         voucherCode: v.voucherCode,
+                                        voucherType: v.voucherType,
                                         modelName: v.modelName,
                                         modelQty: v.modelQty,
                                         dateTime: v.dateTime,
@@ -2415,11 +2525,21 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                       Mã Phiếu: {bomPrintModalData.voucherCode}
                     </span>
                   )}
-                  <p className="text-slate-600">Model (Lệnh SX): <strong className="text-pink-900 text-sm">{bomPrintModalData.modelName}</strong></p>
+                  <p className="text-slate-600">
+                    {bomPrintModalData.voucherType === 'EXCEL' ? 'Đơn Hàng / File Excel:' : 'Model (Lệnh SX):'}{' '}
+                    <strong className="text-pink-900 text-sm">{bomPrintModalData.modelName}</strong>
+                  </p>
                   <p className="text-slate-600">Người lập / xuất kho: <strong className="text-slate-900">{bomPrintModalData.person}</strong></p>
                 </div>
                 <div className="text-right space-y-1">
-                  <p className="text-slate-600">Số lượng sản xuất: <strong className="text-pink-700 text-base font-black">{bomPrintModalData.modelQty} Bộ</strong></p>
+                  <p className="text-slate-600">
+                    {bomPrintModalData.voucherType === 'EXCEL' ? 'Tổng mã linh kiện:' : 'Số lượng sản xuất:'}{' '}
+                    <strong className="text-pink-700 text-base font-black">
+                      {bomPrintModalData.voucherType === 'EXCEL'
+                        ? `${bomPrintModalData.items.length} LK`
+                        : `${bomPrintModalData.modelQty} Bộ`}
+                    </strong>
+                  </p>
                   <p className="text-slate-500 text-[11px]">Thời gian xuất: {new Date(bomPrintModalData.dateTime).toLocaleString('vi-VN')}</p>
                 </div>
               </div>
@@ -2449,6 +2569,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                       const rem = item.remainingQty ?? Math.max(0, req - exp);
                       const sysPart = storageService.getPartByCode(item.partCode) || parts.find((p) => p.code.toLowerCase() === item.partCode.toLowerCase());
                       const totalStock = sysPart ? sysPart.currentStock : 0;
+                      const resolvedUnit = sysPart?.unit || item.unit || 'Cái';
 
                       return (
                         <tr key={idx} className="hover:bg-slate-50 transition-colors">
@@ -2471,7 +2592,7 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                               </span>
                             )}
                           </td>
-                          <td className="p-3 text-center text-slate-600">{item.unit}</td>
+                          <td className="p-3 text-center text-slate-600">{resolvedUnit}</td>
                           <td className="p-3 text-right font-medium text-slate-600">
                             {item.isExtraConsumable ? (
                               <span className="text-purple-600 font-bold italic">Tiêu hao</span>
@@ -2541,15 +2662,15 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                     const html = `
                       <div style="padding: 24px; font-family: 'Segoe UI', Arial, sans-serif; max-width: 800px; margin: 0 auto; color: #0f172a;">
                         <div style="text-align: center; border-bottom: 3px double #1e3a8a; padding-bottom: 12px; margin-bottom: 20px;">
-                          <h2 style="margin: 0; font-size: 20px; font-weight: 800; text-transform: uppercase; color: #1e3a8a; letter-spacing: 0.5px;">PHIẾU XUẤT KHO & SOẠN HÀNG THEO MODEL (BOM)</h2>
+                          <h2 style="margin: 0; font-size: 20px; font-weight: 800; text-transform: uppercase; color: #1e3a8a; letter-spacing: 0.5px;">${bomPrintModalData.voucherType === 'EXCEL' ? 'PHIẾU XUẤT KHO THEO FILE EXCEL (FIFO)' : 'PHIẾU XUẤT KHO & SOẠN HÀNG THEO MODEL (BOM)'}</h2>
                           ${bomPrintModalData.voucherCode ? `<p style="margin: 4px 0 0 0; font-size: 14px; font-family: monospace; font-weight: bold; color: #1e3a8a;">[ MÃ PHIẾU: ${bomPrintModalData.voucherCode} ${bomPrintModalData.status === 'PARTIAL' ? '- ĐANG XUẤT BÙ' : '- ĐÃ HOÀN THÀNH'} ]</p>` : ''}
                           <p style="margin: 4px 0 0 0; font-size: 13px; color: #475569; font-style: italic;">Quản Lý Kho Linh Kiện - Cơ Chế Xuất Kho Từng Phần / Xuất Bù Nối Đuôi Chuẩn FIFO</p>
                         </div>
 
                         <table style="width: 100%; font-size: 13px; margin-bottom: 20px; border-collapse: collapse;">
                           <tr>
-                            <td style="padding: 6px 0;"><strong>Tên Model (Lệnh SX):</strong> <span style="font-size: 15px; font-weight: bold; color: #1e40af;">${bomPrintModalData.modelName}</span></td>
-                            <td style="padding: 6px 0; text-align: right;"><strong>Số Lượng Sản Xuất:</strong> <span style="font-size: 16px; font-weight: 900; color: #be185d;">${bomPrintModalData.modelQty} Bộ</span></td>
+                            <td style="padding: 6px 0;"><strong>${bomPrintModalData.voucherType === 'EXCEL' ? 'Đơn Hàng / File Excel:' : 'Tên Model (Lệnh SX):'}</strong> <span style="font-size: 15px; font-weight: bold; color: #1e40af;">${bomPrintModalData.modelName}</span></td>
+                            <td style="padding: 6px 0; text-align: right;"><strong>${bomPrintModalData.voucherType === 'EXCEL' ? 'Số Mã Linh Kiện:' : 'Số Lượng Sản Xuất:'}</strong> <span style="font-size: 16px; font-weight: 900; color: #be185d;">${bomPrintModalData.voucherType === 'EXCEL' ? `${bomPrintModalData.items.length} Mã LK` : `${bomPrintModalData.modelQty} Bộ`}</span></td>
                           </tr>
                           <tr>
                             <td style="padding: 6px 0;"><strong>Thời Gian Thực Hiện:</strong> ${new Date(bomPrintModalData.dateTime).toLocaleString('vi-VN')}</td>
@@ -2584,12 +2705,13 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
                               const rem = item.remainingQty ?? Math.max(0, req - exp);
                               const sysPart = storageService.getPartByCode(item.partCode) || parts.find((p) => p.code.toLowerCase() === item.partCode.toLowerCase());
                               const totalStock = sysPart ? sysPart.currentStock : 0;
+                              const resolvedUnit = sysPart?.unit || item.unit || 'Cái';
                               return `
                                 <tr style="border-bottom: 1px solid #e2e8f0; ${idx % 2 === 1 ? 'background-color: #f8fafc;' : ''}">
                                   <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: center; font-weight: bold;">${idx + 1}</td>
                                   <td style="border: 1px solid #cbd5e1; padding: 6px; font-family: monospace; font-weight: bold; color: #1d4ed8;">${item.partCode}</td>
                                   <td style="border: 1px solid #cbd5e1; padding: 6px; font-weight: 600;">${item.partName} ${item.isExtraConsumable ? `<span style="font-size: 9px; padding: 1px 4px; background-color: #f3e8ff; color: #7e22ce; border-radius: 4px; font-weight: bold; margin-left: 4px;">Tiêu hao</span>` : ''}</td>
-                                  <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: center;">${item.unit}</td>
+                                  <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: center;">${resolvedUnit}</td>
                                   <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: right;">${item.isExtraConsumable ? '<span style="color: #7e22ce; font-style: italic;">Tiêu hao</span>' : item.bomQtyPerSet}</td>
                                   <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: right; font-weight: bold;">${req.toLocaleString('vi-VN')}</td>
                                   <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: right; font-weight: bold; color: #15803d; background-color: #f0fdf4;">${exp.toLocaleString('vi-VN')}</td>
@@ -2647,9 +2769,8 @@ export const StockOutView: React.FC<StockOutViewProps> = ({ parts, settings, onS
         settings={settings}
         initialFile={excelOutFile}
         onSuccess={() => {
+          refreshSavedVouchers();
           onSuccess();
-          setIsExcelOutModalOpen(false);
-          setExcelOutFile(null);
         }}
       />
 

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { KittingQueueItem, AppSettings, BufferLocationMap, BufferPartItem } from './types';
+import { KittingQueueItem, AppSettings, BufferLocationMap, BufferPartItem, BomExportVoucher } from './types';
 import { storageService } from './storage';
 import { SearchableSelect, SelectOption } from './SearchableSelect';
 import { MasterKittingTag } from './masterExcelParser';
@@ -343,14 +343,20 @@ export const KittingView: React.FC<KittingViewProps> = ({
     const deletedBomCodes = storageService.getDeletedBomVoucherCodes();
     deletedBomCodes.forEach((c) => excludedVoucherCodes.add(c.trim().toLowerCase()));
 
+    const activeVoucherCodes = new Set<string>();
+    bomVouchers.forEach((v) => {
+      const vCode = (v.voucherCode || '').trim().toLowerCase();
+      if (vCode && v.status !== 'ROLLED_BACK' && !(v as any).isDeletedFromKitting) {
+        activeVoucherCodes.add(vCode);
+        excludedVoucherCodes.delete(vCode);
+      }
+    });
+
     bomVouchers.forEach((v) => {
       const vCode = (v.voucherCode || '').trim().toLowerCase();
       if (!vCode) return;
-      if (v.status === 'ROLLED_BACK' || (v as any).isDeletedFromKitting) {
+      if ((v.status === 'ROLLED_BACK' || (v as any).isDeletedFromKitting) && !activeVoucherCodes.has(vCode)) {
         excludedVoucherCodes.add(vCode);
-      } else {
-        // Phiếu đang HOẠT ĐỘNG (chưa rollback) TUYỆT ĐỐI không bị loại trừ khỏi danh sách chờ bóc tách
-        excludedVoucherCodes.delete(vCode);
       }
     });
     allTxs.forEach((t) => {
@@ -368,6 +374,15 @@ export const KittingView: React.FC<KittingViewProps> = ({
       }
     });
 
+    // Map active BOM vouchers by voucherCode so queue items with missing/generic title align cleanly
+    const activeBomByCode = new Map<string, BomExportVoucher>();
+    bomVouchers.forEach((v) => {
+      const codeKey = (v.voucherCode || '').trim().toLowerCase();
+      if (codeKey && v.status !== 'ROLLED_BACK' && !(v as any).isDeletedFromKitting) {
+        activeBomByCode.set(codeKey, v);
+      }
+    });
+
     // Consolidate ONLY active PENDING_KITTING items from queue by voucherCode + partCode
     const consolidatedMap = new Map<
       string,
@@ -379,7 +394,20 @@ export const KittingView: React.FC<KittingViewProps> = ({
       const vCode = (item.voucherCode || 'PHIẾU_XUẤT_LẺ').trim();
       if (excludedVoucherCodes.has(vCode.toLowerCase())) return;
 
-      const vTitle = (item.voucherTitle || '').trim().toLowerCase();
+      const matchedBom = activeBomByCode.get(vCode.toLowerCase());
+      const rawTitle = (item.voucherTitle || '').trim();
+      const isGenericTitle = !rawTitle || rawTitle.toLowerCase() === `phiếu xuất ${vCode.toLowerCase()}`;
+      const defaultBomTitle = matchedBom
+        ? matchedBom.voucherType === 'EXCEL'
+          ? matchedBom.modelName
+          : `Model BOM: ${matchedBom.modelName}`
+        : '';
+      const normalizedTitle =
+        matchedBom && isGenericTitle
+          ? defaultBomTitle
+          : rawTitle;
+
+      const vTitle = normalizedTitle.toLowerCase();
       const pCode = item.partCode.trim().toLowerCase();
       const groupKey = vCode === 'PHIẾU_XUẤT_LẺ' ? `phiếu_xuất_lẻ__${pCode}` : `${vCode.toLowerCase()}__${vTitle}__${pCode}`;
 
@@ -427,7 +455,7 @@ export const KittingView: React.FC<KittingViewProps> = ({
           ...item,
           voucherCode: vCode,
           voucherTitle:
-            item.voucherTitle ||
+            normalizedTitle ||
             (vCode === 'PHIẾU_XUẤT_LẺ'
               ? 'Linh kiện xuất lẻ (Chưa gán mã phiếu)'
               : `Phiếu xuất ${vCode}`),
@@ -446,7 +474,10 @@ export const KittingView: React.FC<KittingViewProps> = ({
       if (!vCode || excludedVoucherCodes.has(vCode.toLowerCase())) return;
       if (v.status === 'ROLLED_BACK' || (v as any).isDeletedFromKitting) return;
 
-      const vTitle = `Model BOM: ${v.modelName}`;
+      const vTitle =
+        v.voucherType === 'EXCEL'
+          ? v.modelName || `Phiếu Excel ${vCode}`
+          : `Model BOM: ${v.modelName}`;
       (v.items || []).forEach((item) => {
         const exportedQty = item.exportedQty ?? item.currentBatchQty ?? item.totalQtyOut ?? 0;
         if (exportedQty <= 0) return;
@@ -581,10 +612,10 @@ export const KittingView: React.FC<KittingViewProps> = ({
 
       for (const pItem of sortedByFifo) {
         if (andonRemaining <= 0) break;
-        // CRITICAL: Tuyệt đối KHÔNG trừ tồn Andon vào các phiếu xuất BOM chính thức (PXK-BOM-...)
-        // Tiến độ bóc tách của phiếu BOM CHỈ ghi nhận khi thủ kho chủ động quét thẻ thùng Kitting Smart
+        // CRITICAL: Tuyệt đối KHÔNG trừ tồn Andon vào bất kỳ phiếu xuất kho có mã phiếu riêng nào (BOM, Excel, hay mã tự đặt)
+        // Tiến độ bóc tách của phiếu CHỈ ghi nhận khi người thực hiện chủ động quét/chọn đúng phiếu này!
         const vCode = (pItem.voucherCode || '').trim().toUpperCase();
-        if (vCode.startsWith('PXK-')) continue;
+        if (vCode && vCode !== 'PHIẾU_XUẤT_LẺ') continue;
 
         const unkitted = Math.max(0, pItem.rawQuantity - (pItem.kittedQuantity || 0));
         if (unkitted <= 0) continue;
@@ -1253,7 +1284,7 @@ export const KittingView: React.FC<KittingViewProps> = ({
       }
 
       // 1. Sync kitted quantity directly to BomExportVouchers and Supabase Cloud
-      if (targetVoucher && targetVoucher.toUpperCase().startsWith('PXK-')) {
+      if (targetVoucher && targetVoucher !== 'PHIẾU_XUẤT_LẺ' && targetVoucher !== 'GIAO_ANDON' && targetVoucher !== 'KHO_OUTBUFFER') {
         const bomVouchers = storageService.getBomExportVouchers();
         const vIdx = bomVouchers.findIndex(
           (v) => v.voucherCode.trim().toLowerCase() === targetVoucher.trim().toLowerCase()
